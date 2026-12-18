@@ -33,6 +33,14 @@ spec:
           ports:
             - containerPort: 8080
               name: service
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
           env:
             - name: OTEL_SERVICE_NAME
               valueFrom:
@@ -43,7 +51,7 @@ spec:
               value: "opentelemetry-demo-otelcol"
             - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
               value: cumulative
-            - name: EMAIL_SERVICE_PORT
+            - name: EMAIL_PORT
               value: "8080"
             - name: APP_ENV
               value: production
