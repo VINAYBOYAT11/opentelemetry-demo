@@ -14,6 +14,10 @@ src/*/*/Dockerfile
 ###################################
 
 ###################################
+# payment
+./src/payment/node_modules/
+
+###################################
 # frontend
 ./src/frontend/node_modules/
 

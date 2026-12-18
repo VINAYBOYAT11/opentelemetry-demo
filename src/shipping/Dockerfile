@@ -30,6 +30,10 @@ WORKDIR /app/
 COPY /src/shipping/ /app/
 COPY /pb/ /app/proto/
 
+RUN if [ "${TARGETPLATFORM}" = "${BUILDPLATFORM}" ] ; then \
+        cargo test --locked --features="dockerproto"; \
+    fi
+
 # Compile or crosscompile
 RUN if [ "${TARGETPLATFORM}" = "${BUILDPLATFORM}" ] ; then \
         cargo build -r --features="dockerproto"; \

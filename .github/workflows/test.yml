@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       publish_image:
-        description: Publish to ECR Public (requires an active AWS account and OIDC role)
+        description: Promote the smoke-tested image to ECR Public
         type: boolean
         default: false
       deploy_to_eks:
-        description: Deploy to the existing EKS cluster after publishing (also enables publishing)
+        description: Deploy the smoke-tested image to the existing EKS workload (also promotes it)
         type: boolean
         default: false
 
@@ -20,12 +20,12 @@ permissions:
   contents: read
 
 jobs:
-  go-checks:
+  service-checks:
+    name: Product Catalog build and runtime check
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    defaults:
-      run:
-        working-directory: src/product-catalog
+    timeout-minutes: 20
+    env:
+      IMAGE: ci-product-catalog
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -33,172 +33,57 @@ jobs:
           go-version-file: src/product-catalog/go.mod
           cache-dependency-path: src/product-catalog/go.sum
       - name: Build, vet and test
+        working-directory: src/product-catalog
         run: |
           go build ./...
           go vet ./...
           go test ./...
-
-  docker-smoke:
-    needs: go-checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - name: Build container
-        run: docker build -f src/product-catalog/Dockerfile -t product-catalog-ci .
-      - name: Check that Product Catalog starts and listens
+      - name: Install gRPC smoke-test client
+        run: go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
+      - name: Build Product Catalog image
+        run: docker build -f src/product-catalog/Dockerfile -t "$IMAGE" .
+      - name: Verify ListProducts returns catalog data
         run: |
           set -euo pipefail
-          trap 'docker logs product-catalog-ci 2>&1 || true; docker rm -f product-catalog-ci >/dev/null 2>&1 || true' EXIT
-          docker run -d --name product-catalog-ci -p 127.0.0.1:8088:8088 product-catalog-ci
-          for attempt in $(seq 1 20); do
-            if timeout 1 bash -c '</dev/tcp/127.0.0.1/8088'; then exit 0; fi
-            if [ "$(docker inspect -f '{{.State.Running}}' product-catalog-ci)" != true ]; then exit 1; fi
+          docker run -d --name ci-product-catalog -p 127.0.0.1:8080:8080 \
+            -e PRODUCT_CATALOG_PORT=8080 "$IMAGE" >/dev/null
+          cleanup() {
+            docker logs ci-product-catalog 2>&1 || true
+            docker rm -f ci-product-catalog >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/8080' 2>/dev/null; then break; fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' ci-product-catalog)" != true ]]; then exit 1; fi
             sleep 1
           done
-          exit 1
-
-      - name: Export the image that passed smoke testing
+          grpcurl -plaintext -import-path pb -proto demo.proto -d '{}' \
+            127.0.0.1:8080 oteldemo.ProductCatalogService/ListProducts \
+            | tee /tmp/service-response.json
+          jq -e '.products | length > 0' /tmp/service-response.json
+      - name: Save exact smoke-tested image for explicit promotion
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
-        run: docker save --output /tmp/product-catalog-image.tar product-catalog-ci
+        run: |
+          docker image inspect --format '{{.Id}}' "$IMAGE" > /tmp/image-id
+          docker save --output /tmp/image.tar "$IMAGE"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
         with:
-          name: product-catalog-image
-          path: /tmp/product-catalog-image.tar
+          name: smoke-tested-product-catalog
+          path: |
+            /tmp/image.tar
+            /tmp/image-id
           retention-days: 1
           if-no-files-found: error
 
-  publish:
+  release:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
-    needs: docker-smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    needs: service-checks
+    uses: ./.github/workflows/service-release.yml
+    with:
+      service: product-catalog
+      publish_image: ${{ inputs.publish_image }}
+      deploy_to_eks: ${{ inputs.deploy_to_eks }}
     permissions:
       contents: read
       id-token: write
-    outputs:
-      image: ${{ steps.release.outputs.image }}
-    env:
-      AWS_REGION: us-east-1
-      ECR_PUBLIC_ALIAS: ${{ vars.AWS_ECR_PUBLIC_ALIAS }}
-      ECR_PUBLIC_REPOSITORY: ${{ vars.AWS_ECR_PUBLIC_REPOSITORY }}
-      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-    steps:
-      - uses: actions/checkout@v5
-      - name: Validate publish configuration
-        run: |
-          : "${ECR_PUBLIC_ALIAS:?Set AWS_ECR_PUBLIC_ALIAS}"
-          : "${ECR_PUBLIC_REPOSITORY:?Set AWS_ECR_PUBLIC_REPOSITORY}"
-          : "${AWS_ROLE_ARN:?Set AWS_ROLE_ARN}"
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: product-catalog-image
-          path: /tmp
-      - name: Publish commit-tagged image to ECR Public
-        id: release
-        run: |
-          set -euo pipefail
-          aws ecr-public get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin public.ecr.aws
-          IMAGE="public.ecr.aws/$ECR_PUBLIC_ALIAS/$ECR_PUBLIC_REPOSITORY:product-catalog-$GITHUB_SHA"
-          docker load --input /tmp/product-catalog-image.tar
-          docker tag product-catalog-ci "$IMAGE"
-          docker push "$IMAGE"
-          digest_ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
-          [[ "$digest_ref" == "${IMAGE%:*}@sha256:"* ]]
-          printf 'image=%s\n' "$digest_ref" >> "$GITHUB_OUTPUT"
-          printf 'Published image: %s\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
-
-  deploy-eks:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && inputs.deploy_to_eks
-    needs: publish
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: eks-demo
-    concurrency:
-      group: product-catalog-eks-demo
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      AWS_REGION: ${{ vars.EKS_AWS_REGION }}
-      EKS_CLUSTER: ${{ vars.EKS_CLUSTER_NAME }}
-      K8S_NAMESPACE: ${{ vars.EKS_NAMESPACE }}
-      EKS_ROLE_ARN: ${{ vars.EKS_DEPLOY_ROLE_ARN }}
-      IMAGE: ${{ needs.publish.outputs.image }}
-      DEPLOYMENT: opentelemetry-demo-productcatalogservice
-      CONTAINER: productcatalogservice
-    steps:
-      - name: Validate EKS configuration
-        run: |
-          : "${AWS_REGION:?Set EKS_AWS_REGION}"
-          : "${EKS_CLUSTER:?Set EKS_CLUSTER_NAME}"
-          : "${K8S_NAMESPACE:?Set EKS_NAMESPACE}"
-          : "${EKS_ROLE_ARN:?Set EKS_DEPLOY_ROLE_ARN}"
-          [[ "$IMAGE" =~ ^public\.ecr\.aws/.+@sha256:[0-9a-f]{64}$ ]]
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.EKS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: src/product-catalog/go.mod
-          cache: false
-      - name: Install the gRPC smoke-test client
-        run: go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
-      - name: Connect to the existing EKS cluster
-        run: |
-          aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER" --kubeconfig "$RUNNER_TEMP/eks-demo-kubeconfig"
-          printf 'KUBECONFIG=%s\n' "$RUNNER_TEMP/eks-demo-kubeconfig" >> "$GITHUB_ENV"
-      - name: Release, verify and restore the previous image on failure
-        run: |
-          set -euo pipefail
-          target="deployment/$DEPLOYMENT"
-          k() { kubectl --namespace "$K8S_NAMESPACE" "$@"; }
-          current_image() {
-            k get "$target" -o "jsonpath={.spec.template.spec.containers[?(@.name=='$CONTAINER')].image}"
-          }
-          health() (
-            set -euo pipefail
-            k port-forward --address 127.0.0.1 "$target" 18080:8080 > /tmp/catalog-forward.log 2>&1 &
-            pf=$!
-            trap 'kill "$pf" 2>/dev/null || true' EXIT
-            for attempt in $(seq 1 20); do
-              if grep -q 'Forwarding from 127.0.0.1:18080' /tmp/catalog-forward.log && grpcurl -plaintext -max-time 2 -import-path pb -proto demo.proto -d '{}' 127.0.0.1:18080 oteldemo.ProductCatalogService/ListProducts > /tmp/catalog-response.json && jq -e '.products | length > 0' /tmp/catalog-response.json >/dev/null; then
-                return 0
-              fi
-              if ! kill -0 "$pf" 2>/dev/null; then break; fi
-              sleep 1
-            done
-            cat /tmp/catalog-forward.log >&2
-            return 1
-          )
-          k rollout status "$target" --timeout=90s
-          previous=$(current_image)
-          : "${previous:?Target container not found in existing deployment}"
-          if [[ "$previous" == "$IMAGE" ]]; then
-            health
-            printf 'Already running %s; ListProducts smoke test passed.\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          k set image "$target" "$CONTAINER=$IMAGE"
-          if k rollout status "$target" --timeout=180s && [[ "$(current_image)" == "$IMAGE" ]] && health; then
-            printf 'Rolled out %s; ListProducts smoke test passed.\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [[ "$(current_image)" != "$IMAGE" ]]; then
-            echo 'Target changed outside this release; stopping without overwriting it.' >&2
-            exit 1
-          fi
-          if k set image "$target" "$CONTAINER=$previous" && k rollout status "$target" --timeout=180s && health; then
-            printf 'Release failed; previous image restored and reachable: %s\n' "$previous" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'Release failed and recovery could not be verified.' >&2
-          fi
-          exit 1

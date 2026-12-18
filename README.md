@@ -1,6 +1,6 @@
 # Astronomy Shop on Amazon EKS
 
-I deployed the OpenTelemetry Astronomy Shop microservices on Amazon EKS as a hands-on DevOps project. The application is from the [upstream OpenTelemetry Demo](https://github.com/open-telemetry/opentelemetry-demo). My work in this fork was adapting its container images and Kubernetes configuration for AWS, provisioning the EKS environment, and building automation for the Product Catalog service.
+I deployed the OpenTelemetry Astronomy Shop microservices on Amazon EKS as a hands-on DevOps project. The application is from the [upstream OpenTelemetry Demo](https://github.com/open-telemetry/opentelemetry-demo). My work in this fork was adapting its container images and Kubernetes configuration for AWS, provisioning the EKS environment, and building service CI/CD automation.
 
 ## Deployment walkthrough
 
@@ -10,19 +10,33 @@ I deployed the OpenTelemetry Astronomy Shop microservices on Amazon EKS as a han
 | 2. Prepare the images | Built and tagged the images needed for the AWS deployment, published images to Amazon ECR, and updated the deployment configuration to use the registry images. | [Image publishing script](local_to_ecr.sh) · [Image list](list_images.txt) |
 | 3. Provision the AWS environment | Used Terraform to provision the infrastructure for Amazon EKS. | [EKS infrastructure](eks/) |
 | 4. Deploy the application | Configured Kubernetes access to the EKS cluster, deployed the Astronomy Shop services, and checked that the application was running. | [Kubernetes manifests](Kubernates/) |
-| 5. Automate Product Catalog CI/CD | Added GitHub Actions checks, an optional AWS OIDC release, and an EKS rollout with a service smoke test and rollback. | [Product Catalog workflow](.github/workflows/test.yml) |
+| 5. Validate and release app services | Added five independent AWS-free build and application-behavior workflows. Each service workflow can manually promote its tested image and optionally roll it out to its existing EKS Deployment. | [Product Catalog](.github/workflows/test.yml) · [Payment](.github/workflows/payment.yml) · [Currency](.github/workflows/currency.yml) · [Email](.github/workflows/email.yml) · [Shipping](.github/workflows/shipping.yml) |
 
-### Product Catalog CI/CD
+### Five-service CI/CD
 
-The original EKS deployment covered the full Astronomy Shop. This pipeline releases **Product Catalog**, one service in that deployment. Pull requests and pushes run the Go build, vet, tests, and a container startup smoke check without AWS. Neither of the cloud steps runs on a push or pull request.
+The historical EKS deployment covered the full Astronomy Shop; these workflows do not validate or redeploy that full shop. Each service has an independent pull-request, `Main-2` push, and manual workflow. Together they build and run **Product Catalog, Payment, Currency, Email, and Shipping** as five distinct application services. Their checks exercise Product Catalog `ListProducts`, Payment `Charge` (with the repository's local flagd fixture), Currency `Convert`, Email's health and order-confirmation HTTP endpoints, and Shipping `GetQuote` (with a local quote-service fixture). The service Dockerfiles are built from the repository root, matching their Docker Compose contexts. Kubernetes readiness probes use each service's gRPC health implementation or Email's `/health` endpoint. The workflows share a reusable release workflow for manually gated ECR/EKS operations.
+
+The PR and push jobs have read-only repository permissions and do not configure AWS credentials, call AWS, publish images, provision resources, or connect to a cluster. Local smoke tests use disposable containers and fixtures; they do not represent a live EKS validation.
 
 | Manual option on `Main-2` | What happens |
 | --- | --- |
-| Neither box selected | CI checks only. |
-| `publish_image` | Push the exact image that passed the smoke check to ECR Public and record the commit tag. No cluster change. |
-| `deploy_to_eks` | Publish that image, deploy by digest to the existing Product Catalog workload, wait for rollout, and call the service's `ListProducts` gRPC method. If rollout or the smoke test fails, restore the previous image and report the release as failed. |
+| Neither box selected | Run that workflow's service-specific build and AWS-free runtime check only. |
+| `publish_image` | Promote the exact image artifact that passed that check to ECR Public, verify its image ID, and record its digest. No cluster change. |
+| `deploy_to_eks` | Promote that same tested image, deploy it by digest to that workflow's existing workload, wait for readiness/rollout and call its service-specific behavior check. If rollout or the check fails, restore the previous image and verify recovery. Updates to the same service are serialized. |
 
-Before enabling a cloud run, configure GitHub OIDC and the publish variables `AWS_ROLE_ARN`, `AWS_ECR_PUBLIC_ALIAS`, and `AWS_ECR_PUBLIC_REPOSITORY`. For deployment, configure the `eks-demo` GitHub environment with `EKS_DEPLOY_ROLE_ARN`, `EKS_AWS_REGION`, `EKS_CLUSTER_NAME`, and `EKS_NAMESPACE`. Restrict that environment to `Main-2`; configure approval protection if available. The deployment role needs `eks:DescribeCluster` and namespace-scoped Kubernetes access to read and patch the Product Catalog deployment, read its pods, and port-forward to the service container. The runner needs network access to the cluster API. The workflow updates an existing workload; it does not provision AWS infrastructure.
+Before enabling a cloud run, dispatch the service's own workflow and configure GitHub OIDC plus the publish variables `AWS_ROLE_ARN`, `AWS_ECR_PUBLIC_ALIAS`, and `AWS_ECR_PUBLIC_REPOSITORY`. For deployment, configure the `eks-demo` GitHub environment with `EKS_DEPLOY_ROLE_ARN`, `EKS_AWS_REGION`, `EKS_CLUSTER_NAME`, and `EKS_NAMESPACE`. Restrict that environment to `Main-2`; configure approval protection if available. The deployment role needs `eks:DescribeCluster` and namespace-scoped Kubernetes access to read and patch the service Deployment, read its pods, and port-forward to the service container. The runner needs network access to the cluster API. The reusable release workflow updates an existing workload; it does not provision AWS infrastructure.
+
+#### AWS-free validation performed for this change
+
+These are local container checks, not a live EKS deployment. The GitHub Actions workflow was not manually dispatched.
+
+| Service | Build and code checks | Runtime result |
+| --- | --- | --- |
+| Product Catalog | `go build ./...`, `go vet ./...`, `go test ./...`; root-context Docker build | gRPC `ListProducts` returned 10 products. |
+| Payment | Root-context Docker build; `npm ci --omit=dev` | gRPC `Charge` returned a transaction ID using the local flagd fixture. The existing npm lockfile reports 59 audit findings (50 moderate, 8 high, 1 critical); dependency remediation is outside this CI/CD change. |
+| Currency | Root-context Docker build with `OPENTELEMETRY_CPP_VERSION=1.23.0` | gRPC `Convert` returned EUR for a USD request. |
+| Email | Root-context Docker build; `ruby -c src/email/email_server.rb` | HTTP `/health` returned `ok`; a confirmation POST completed and the local test mail adapter logged the recipient. |
+| Shipping | Root-context Docker build (including `cargo test --locked --features=dockerproto`) | gRPC `GetQuote` returned the configured USD quote from a local HTTP fixture. |
 
 ### Reproduce and verify
 

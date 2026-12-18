@@ -1,0 +1,84 @@
+name: Currency CI/CD
+
+on:
+  pull_request:
+    branches: [Main-2]
+  push:
+    branches: [Main-2]
+  workflow_dispatch:
+    inputs:
+      publish_image:
+        description: Promote the smoke-tested image to ECR Public
+        type: boolean
+        default: false
+      deploy_to_eks:
+        description: Deploy the smoke-tested image to the existing EKS workload (also promotes it)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  service-checks:
+    name: Currency build and runtime check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      IMAGE: ci-currency
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - name: Install gRPC smoke-test client
+        run: go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
+      - name: Build Currency image from the root context
+        run: docker build --build-arg OPENTELEMETRY_CPP_VERSION=1.23.0 -f src/currency/Dockerfile -t "$IMAGE" .
+      - name: Verify USD to EUR conversion
+        run: |
+          set -euo pipefail
+          docker run -d --name ci-currency -p 127.0.0.1:8080:8080 \
+            -e CURRENCY_PORT=8080 -e VERSION=1.12.0 "$IMAGE" >/dev/null
+          cleanup() {
+            docker logs ci-currency 2>&1 || true
+            docker rm -f ci-currency >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/8080' 2>/dev/null; then break; fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' ci-currency)" != true ]]; then exit 1; fi
+            sleep 1
+          done
+          grpcurl -plaintext -import-path pb -proto demo.proto \
+            -d '{"from":{"currencyCode":"USD","units":"10"},"toCode":"EUR"}' \
+            127.0.0.1:8080 oteldemo.CurrencyService/Convert \
+            | tee /tmp/service-response.json
+          jq -e '.currencyCode == "EUR" and (.units | tonumber) > 0' /tmp/service-response.json
+      - name: Save exact smoke-tested image for explicit promotion
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
+        run: |
+          docker image inspect --format '{{.Id}}' "$IMAGE" > /tmp/image-id
+          docker save --output /tmp/image.tar "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
+        with:
+          name: smoke-tested-currency
+          path: |
+            /tmp/image.tar
+            /tmp/image-id
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
+    needs: service-checks
+    uses: ./.github/workflows/service-release.yml
+    with:
+      service: currency
+      publish_image: ${{ inputs.publish_image }}
+      deploy_to_eks: ${{ inputs.deploy_to_eks }}
+    permissions:
+      contents: read
+      id-token: write

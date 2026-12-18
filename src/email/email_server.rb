@@ -10,9 +10,14 @@ require "opentelemetry/exporter/otlp"
 require "opentelemetry/instrumentation/sinatra"
 
 set :port, ENV["EMAIL_PORT"]
+set :bind, "0.0.0.0"
 
 OpenTelemetry::SDK.configure do |c|
   c.use "OpenTelemetry::Instrumentation::Sinatra"
+end
+
+get "/health" do
+  "ok"
 end
 
 post "/send_order_confirmation" do

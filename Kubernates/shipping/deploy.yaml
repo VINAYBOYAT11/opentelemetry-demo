@@ -33,6 +33,14 @@ spec:
           ports:
             - containerPort: 8080
               name: service
+          readinessProbe:
+            grpc:
+              port: 8080
+              service: oteldemo.ShippingService
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
           env:
             - name: OTEL_SERVICE_NAME
               valueFrom:
@@ -45,7 +53,7 @@ spec:
               value: cumulative
             - name: SHIPPING_SERVICE_PORT
               value: "8080"
-            - name: QUOTE_SERVICE_ADDR
+            - name: QUOTE_ADDR
               value: http://opentelemetry-demo-quoteservice:8080
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://$(OTEL_COLLECTOR_NAME):4317

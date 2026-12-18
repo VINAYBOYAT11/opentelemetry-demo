@@ -1,0 +1,81 @@
+name: Email CI/CD
+
+on:
+  pull_request:
+    branches: [Main-2]
+  push:
+    branches: [Main-2]
+  workflow_dispatch:
+    inputs:
+      publish_image:
+        description: Promote the smoke-tested image to ECR Public
+        type: boolean
+        default: false
+      deploy_to_eks:
+        description: Deploy the smoke-tested image to the existing EKS workload (also promotes it)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  service-checks:
+    name: Email build and runtime check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ci-email
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check Email source syntax
+        run: ruby -c src/email/email_server.rb
+      - name: Build Email image
+        run: docker build -f src/email/Dockerfile -t "$IMAGE" .
+      - name: Verify health and order-confirmation behavior
+        run: |
+          set -euo pipefail
+          docker run -d --name ci-email -p 127.0.0.1:8080:8080 \
+            -e EMAIL_PORT=8080 "$IMAGE" >/dev/null
+          cleanup() {
+            docker logs ci-email 2>&1 || true
+            docker rm -f ci-email >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/health | grep -Fxq ok; then break; fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' ci-email)" != true ]]; then exit 1; fi
+            sleep 1
+          done
+          curl --fail --silent --show-error http://127.0.0.1:8080/health | grep -Fx 'ok'
+          curl --fail --silent --show-error -X POST \
+            -H 'Content-Type: application/json' \
+            --data '{"email":"ci@example.com","order":{"order_id":"ci-order-1","shipping_tracking_id":"ci-track","shipping_cost":{"units":0,"nanos":0,"currency_code":"USD"},"shipping_address":{"street_address_1":"1 Main","street_address_2":"","city":"Test","country":"US","zip_code":"90210"},"items":[{"item":{"product_id":"ci-product","quantity":1},"cost":{"units":1,"nanos":0,"currency_code":"USD"}}]}}' \
+            http://127.0.0.1:8080/send_order_confirmation
+          docker logs ci-email 2>&1 | grep -F 'Order confirmation email sent to: ci@example.com'
+      - name: Save exact smoke-tested image for explicit promotion
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
+        run: |
+          docker image inspect --format '{{.Id}}' "$IMAGE" > /tmp/image-id
+          docker save --output /tmp/image.tar "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
+        with:
+          name: smoke-tested-email
+          path: |
+            /tmp/image.tar
+            /tmp/image-id
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
+    needs: service-checks
+    uses: ./.github/workflows/service-release.yml
+    with:
+      service: email
+      publish_image: ${{ inputs.publish_image }}
+      deploy_to_eks: ${{ inputs.deploy_to_eks }}
+    permissions:
+      contents: read
+      id-token: write
