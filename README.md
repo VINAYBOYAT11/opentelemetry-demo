@@ -10,11 +10,11 @@ I deployed the OpenTelemetry Astronomy Shop microservices on Amazon EKS as a han
 | 2. Prepare the images | Built and tagged the images needed for the AWS deployment, published images to Amazon ECR, and updated the deployment configuration to use the registry images. | [Image publishing script](local_to_ecr.sh) · [Image list](list_images.txt) |
 | 3. Provision the AWS environment | Used Terraform to provision the infrastructure for Amazon EKS. | [EKS infrastructure](eks/) |
 | 4. Deploy the application | Configured Kubernetes access to the EKS cluster, deployed the Astronomy Shop services, and checked that the application was running. | [Kubernetes manifests](Kubernates/) |
-| 5. Automate the Product Catalog build | Added GitHub Actions jobs for the Go build, tests, code quality, and a container smoke check. The publish job uses AWS OIDC for temporary credentials and pushes a run-specific container tag to ECR Public. | [Product Catalog workflow](.github/workflows/test.yml) |
+| 5. Automate the Product Catalog build | Added GitHub Actions jobs for the Go build, tests, code quality, and a container smoke check. Optional manual publishing uses AWS OIDC for temporary credentials and pushes a commit-tagged image to ECR Public. | [Product Catalog workflow](.github/workflows/test.yml) |
 
 ### Build automation vs. cluster deployment
 
-The historical EKS deployment covered the full Astronomy Shop. The workflow in this repository targets **Product Catalog**, not every microservice. Its manifest update records the image to deploy in Git. Applying that manifest and checking rollout health are separate Kubernetes operations.
+The historical EKS deployment covered the full Astronomy Shop. The workflow in this repository targets **Product Catalog**, not every microservice. Build, vet, unit tests, and the container smoke check run without AWS credentials. To publish, run the workflow manually with `publish_image` enabled after setting `AWS_ROLE_ARN`, `AWS_ECR_PUBLIC_ALIAS`, and `AWS_ECR_PUBLIC_REPOSITORY`. Publishing does not change the repository or deploy anything to a cluster. Applying the new image and verifying rollout health are separate Kubernetes operations.
 
 ### Reproduce and verify
 
