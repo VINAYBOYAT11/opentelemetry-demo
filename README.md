@@ -1,3 +1,27 @@
+# Astronomy Shop on Amazon EKS
+
+I deployed the OpenTelemetry Astronomy Shop microservices on Amazon EKS as a hands-on DevOps project. The application is from the [upstream OpenTelemetry Demo](https://github.com/open-telemetry/opentelemetry-demo). My work in this fork was adapting its container images and Kubernetes configuration for AWS, provisioning the EKS environment, and building automation for the Product Catalog service.
+
+## Deployment walkthrough
+
+| Stage | What I did | Where to look |
+| --- | --- | --- |
+| 1. Run the application locally | Started with the Docker Compose deployment to understand and validate the services before moving to a cluster. | [Compose configuration](docker-compose.yml) |
+| 2. Prepare the images | Built and tagged the images needed for the AWS deployment, published images to Amazon ECR, and updated the deployment configuration to use the registry images. | [Image publishing script](local_to_ecr.sh) · [Image list](list_images.txt) |
+| 3. Provision the AWS environment | Used Terraform to provision the infrastructure for Amazon EKS. | [EKS infrastructure](eks/) |
+| 4. Deploy the application | Configured Kubernetes access to the EKS cluster, deployed the Astronomy Shop services, and checked that the application was running. | [Kubernetes manifests](Kubernates/) |
+| 5. Automate the Product Catalog build | Added GitHub Actions jobs for the Go build, tests, code quality, and a container smoke check. The publish job uses AWS OIDC for temporary credentials and pushes a run-specific container tag to ECR Public. | [Product Catalog workflow](.github/workflows/test.yml) |
+
+### Build automation vs. cluster deployment
+
+The historical EKS deployment covered the full Astronomy Shop. The workflow in this repository targets **Product Catalog**, not every microservice. Its manifest update records the image to deploy in Git. Applying that manifest and checking rollout health are separate Kubernetes operations.
+
+### Reproduce and verify
+
+Use the upstream Docker instructions below to get a local baseline. For an EKS deployment, review the infrastructure plan and image references first, connect `kubectl` to your own EKS cluster, then apply the manifests for the intended namespace. Use `kubectl get pods,svc -n <namespace>` to inspect workloads and services; use `kubectl rollout status deployment/<name> -n <namespace>` to verify the deployment, then smoke-test the storefront. AWS resources can incur charges.
+
+---
+
 **Note:** This project is a fork of `opentelemetry-demo`. Thanks to the team and contributors for opensourcing this wonderful demo project. Definitely one of the best on internet.
 
 <!-- markdownlint-disable-next-line -->
