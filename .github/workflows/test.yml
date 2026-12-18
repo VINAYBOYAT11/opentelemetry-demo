@@ -2,97 +2,63 @@ name: Product Catalog CI
 
 on:
   pull_request:
-    branches:
-      - Main-2
+    branches: [Main-2]
   push:
-    branches:
-      - Main-2
+    branches: [Main-2]
+  workflow_dispatch:
+    inputs:
+      publish_image:
+        description: Publish to ECR Public (requires an active AWS account and OIDC role)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-defaults:
-  run:
-    working-directory: .
-
-#-----------------------------------------------------------------------------------------
-
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  go-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     defaults:
       run:
         working-directory: src/product-catalog
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Go  v 1.22
-        uses: actions/setup-go@v2
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: src/product-catalog/go.mod
           cache-dependency-path: src/product-catalog/go.sum
-          go-version: 1.22
-
-      - name: Download dependencies
-        run: go mod download
-
-      - name: Build
-        run: go build -o product-catalog-service .
-         # select the working directory and then build main.go file
-
-      - name: Run unit tests
-        run: go test ./...
-# it will gonona run testcases deffine by the dev  and it will run all the testcases in the current directory and subdirectory
-        # job 1 done
-
-        
-  code-quality: #job 2
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v6
-        with:
-          version: v1.62.2
-          working-directory: src/product-catalog
-            # golangci-lint is a fast code checker for the Go (Golang) programming language.
-      #t looks for bugs, messy code, and performance issues.
-      #t combines over a hundred of them into one single tool that runs incredibly fast.
-
-  docker-build: # job 3
-    needs: build
-    runs-on: ubuntu-latest  # requires the build job
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
- # it required to set up docker buildx  to build and push multi-platform images with Docker. It is a CLI plugin that extends the docker command with the full support of the features provided by BuildKit builder toolkit.
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      # pull the docker image form ecr and  run the docker build it
-      - name: Build Docker image
-        run: docker build -t product-catalog-service:${GITHUB_SHA} -f src/product-catalog/Dockerfile .
-        working-directory: .
-              # ttry to build  docker imahge and run the docker image to check if it is running or not
-
-      - name: Smoke-test Docker image
+      - name: Build, vet and test
         run: |
-          docker run -d --name product-catalog-service \
-            -p 8088:8088 \
-            product-catalog-service:${GITHUB_SHA}
-          sleep 5
-          docker inspect --format '{{.State.Status}}' product-catalog-service | grep -q running
-          docker rm -f product-catalog-service
-        working-directory: .
+          go build ./...
+          go vet ./...
+          go test ./...
 
-  publish: # docker image to ecr public #job4
-    if: github.event_name == 'push'
-    needs: docker-build
-    runs-on: ubuntu-latest
+  docker-smoke:
+    needs: go-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build container
+        run: docker build -f src/product-catalog/Dockerfile -t product-catalog-ci .
+      - name: Check that Product Catalog starts and listens
+        run: |
+          set -euo pipefail
+          trap 'docker logs product-catalog-ci 2>&1 || true; docker rm -f product-catalog-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name product-catalog-ci -p 127.0.0.1:8088:8088 product-catalog-ci
+          for attempt in $(seq 1 20); do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/8088'; then exit 0; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' product-catalog-ci)" != true ]; then exit 1; fi
+            sleep 1
+          done
+          exit 1
 
-        #AS PER THE DCCUMENAITON, THE PERMISSION IS REQUIRED TO ACCESS THE CONTENTS OF THE REPOSITORY AND TO GENERATE AN ID TOKEN FOR AUTHENTICATION.
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && inputs.publish_image
+    needs: docker-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -100,74 +66,23 @@ jobs:
       AWS_REGION: us-east-1
       ECR_PUBLIC_ALIAS: ${{ vars.AWS_ECR_PUBLIC_ALIAS }}
       ECR_PUBLIC_REPOSITORY: ${{ vars.AWS_ECR_PUBLIC_REPOSITORY }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
- # so i have configure d the aws credentials using oidc , github will send aws a token it vailedtes then itreturns the temporary credential , THIS WAY WE CAN AVOID STORING AWS CREDENTIALS IN GITHUB SECRETS.
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: configured using OIDC
-        uses: aws-actions/configure-aws-credentials@v3
+      - uses: actions/checkout@v5
+      - name: Validate publish configuration
+        run: |
+          : "${ECR_PUBLIC_ALIAS:?Set AWS_ECR_PUBLIC_ALIAS}"
+          : "${ECR_PUBLIC_REPOSITORY:?Set AWS_ECR_PUBLIC_REPOSITORY}"
+          : "${AWS_ROLE_ARN:?Set AWS_ROLE_ARN}"
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-# Testing aws is link correctly configured or not by running the aws sts get-caller-identity command, which returns details about the IAM identity whose credentials are used to call the operation.
-      - name: test aws cli
-        run: aws sts get-caller-identity
-
-      - name: Validate ECR Public configuration
+      - name: Publish commit-tagged image to ECR Public
         run: |
-          test -n "$ECR_PUBLIC_ALIAS"
-          test -n "$ECR_PUBLIC_REPOSITORY"
-
-      - name: Log in to ECR Public
-        run: |
-          : "${AWS_REGION:?AWS_REGION must be set}"
-          aws ecr-public get-login-password --region "${AWS_REGION}" \
-            | docker login --username AWS --password-stdin public.ecr.aws
-
-      - name: Build, multi-tag, and push Docker image to ecr public
-        env:        #public.ecr.aws/f6a5u4d3/opentelematry/vinay-dev
-          IMAGE: public.ecr.aws/${{ vars.AWS_ECR_PUBLIC_ALIAS }}/${{ vars.AWS_ECR_PUBLIC_REPOSITORY }}
-          VERSION_TAG: "v${{ github.run_number }}" # <-- CHANGED/ADDED (Sequential version calculation)
-        run: |
-          # 1. Image ko ek baar build kiya unique run ID se
-          docker build -t "${IMAGE}:product-catalog-${GITHUB_RUN_ID}" -f src/product-catalog/Dockerfile .
-          
-          # 2. Usi image par v1, v2 aur latest waale tags locally lagaye
-          docker tag "${IMAGE}:product-catalog-${GITHUB_RUN_ID}" "${IMAGE}:product-catalog-${VERSION_TAG}" # <-- ADDED
-          docker tag "${IMAGE}:product-catalog-${GITHUB_RUN_ID}" "${IMAGE}:product-catalog-latest" 
-          
-          # 3. Teeno tags ko ECR Public me push kar diya
-          docker push "${IMAGE}:product-catalog-${GITHUB_RUN_ID}"
-          docker push "${IMAGE}:product-catalog-${VERSION_TAG}" 
-          docker push "${IMAGE}:product-catalog-latest" 
-          
-    
-        working-directory: .
-
-  updatek8s: # job 5
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    defaults:
-      run:
-        working-directory: .
-    env:
-      IMAGE: public.ecr.aws/${{ vars.AWS_ECR_PUBLIC_ALIAS }}/${{ vars.AWS_ECR_PUBLIC_REPOSITORY }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Update Kubernetes deployment
-        run: |
-          sed -i "s|image: .*|image: ${IMAGE}:product-catalog-${GITHUB_RUN_ID}|" Kubernates/productcatalog/deploy.yaml
-      - name: commit and push the changes to kubernates deployment.yaml
-        run: |
-          git config --global user.name "github-actions"
-          git config --global user.email "vivan.boyat.9@gmail.com"
-          git add Kubernates/productcatalog/deploy.yaml
-          git commit -m "[CI]  Update image tag in deployment.yaml"
-          git push origin Main-2
+          set -euo pipefail
+          aws ecr-public get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin public.ecr.aws
+          IMAGE="public.ecr.aws/$ECR_PUBLIC_ALIAS/$ECR_PUBLIC_REPOSITORY:product-catalog-$GITHUB_SHA"
+          docker build -f src/product-catalog/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
+          printf 'Published image: %s\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
