@@ -10,11 +10,19 @@ I deployed the OpenTelemetry Astronomy Shop microservices on Amazon EKS as a han
 | 2. Prepare the images | Built and tagged the images needed for the AWS deployment, published images to Amazon ECR, and updated the deployment configuration to use the registry images. | [Image publishing script](local_to_ecr.sh) · [Image list](list_images.txt) |
 | 3. Provision the AWS environment | Used Terraform to provision the infrastructure for Amazon EKS. | [EKS infrastructure](eks/) |
 | 4. Deploy the application | Configured Kubernetes access to the EKS cluster, deployed the Astronomy Shop services, and checked that the application was running. | [Kubernetes manifests](Kubernates/) |
-| 5. Automate the Product Catalog build | Added GitHub Actions jobs for the Go build, tests, code quality, and a container smoke check. Optional manual publishing uses AWS OIDC for temporary credentials and pushes a commit-tagged image to ECR Public. | [Product Catalog workflow](.github/workflows/test.yml) |
+| 5. Automate Product Catalog CI/CD | Added GitHub Actions checks, an optional AWS OIDC release, and an EKS rollout with a service smoke test and rollback. | [Product Catalog workflow](.github/workflows/test.yml) |
 
-### Build automation vs. cluster deployment
+### Product Catalog CI/CD
 
-The historical EKS deployment covered the full Astronomy Shop. The workflow in this repository targets **Product Catalog**, not every microservice. Build, vet, unit tests, and the container smoke check run without AWS credentials. To publish, run the workflow manually with `publish_image` enabled after setting `AWS_ROLE_ARN`, `AWS_ECR_PUBLIC_ALIAS`, and `AWS_ECR_PUBLIC_REPOSITORY`. Publishing does not change the repository or deploy anything to a cluster. Applying the new image and verifying rollout health are separate Kubernetes operations.
+The original EKS deployment covered the full Astronomy Shop. This pipeline releases **Product Catalog**, one service in that deployment. Pull requests and pushes run the Go build, vet, tests, and a container startup smoke check without AWS. Neither of the cloud steps runs on a push or pull request.
+
+| Manual option on `Main-2` | What happens |
+| --- | --- |
+| Neither box selected | CI checks only. |
+| `publish_image` | Push the exact image that passed the smoke check to ECR Public and record the commit tag. No cluster change. |
+| `deploy_to_eks` | Publish that image, deploy by digest to the existing Product Catalog workload, wait for rollout, and call the service's `ListProducts` gRPC method. If rollout or the smoke test fails, restore the previous image and report the release as failed. |
+
+Before enabling a cloud run, configure GitHub OIDC and the publish variables `AWS_ROLE_ARN`, `AWS_ECR_PUBLIC_ALIAS`, and `AWS_ECR_PUBLIC_REPOSITORY`. For deployment, configure the `eks-demo` GitHub environment with `EKS_DEPLOY_ROLE_ARN`, `EKS_AWS_REGION`, `EKS_CLUSTER_NAME`, and `EKS_NAMESPACE`. Restrict that environment to `Main-2`; configure approval protection if available. The deployment role needs `eks:DescribeCluster` and namespace-scoped Kubernetes access to read and patch the Product Catalog deployment, read its pods, and port-forward to the service container. The runner needs network access to the cluster API. The workflow updates an existing workload; it does not provision AWS infrastructure.
 
 ### Reproduce and verify
 
