@@ -10,11 +10,11 @@ I deployed the OpenTelemetry Astronomy Shop microservices on Amazon EKS as a han
 | 2. Prepare the images | Built and tagged the images needed for the AWS deployment, published images to Amazon ECR, and updated the deployment configuration to use the registry images. | [Image publishing script](local_to_ecr.sh) · [Image list](list_images.txt) |
 | 3. Provision the AWS environment | Used Terraform to provision the infrastructure for Amazon EKS. | [EKS infrastructure](eks/) |
 | 4. Deploy the application | Configured Kubernetes access to the EKS cluster, deployed the Astronomy Shop services, and checked that the application was running. | [Kubernetes manifests](Kubernates/) |
-| 5. Validate and release app services | Added AWS-free build and application-behavior checks for Product Catalog, Payment, Currency, and Email. A separately selected manual workflow can promote one checked image and optionally roll it out to its existing EKS Deployment. | [Five-service workflow](.github/workflows/test.yml) |
+| 5. Validate and release app services | Added AWS-free build and application-behavior checks for Product Catalog, Payment, Currency, Email, and Shipping. A separately selected manual workflow can promote one checked image and optionally roll it out to its existing EKS Deployment. | [Five-service workflow](.github/workflows/test.yml) |
 
 ### Five-service CI/CD
 
-The historical EKS deployment covered the full Astronomy Shop; this workflow does not validate or redeploy that full shop. Its pull-request and `Main-2` push checks build and run **Product Catalog, Payment, Currency, and Email** as four separate application services. The checks exercise Product Catalog `ListProducts`, Payment `Charge` (with the repository's local flagd fixture), Currency `Convert`, and Email's health and order-confirmation HTTP endpoints. The service Dockerfiles are built from the repository root, matching their Docker Compose contexts. Kubernetes readiness probes use each service's gRPC health implementation or Email's `/health` endpoint.
+The historical EKS deployment covered the full Astronomy Shop; this workflow does not validate or redeploy that full shop. Its pull-request and `Main-2` push checks build and run **Product Catalog, Payment, Currency, Email, and Shipping** as five separate application services. The checks exercise Product Catalog `ListProducts`, Payment `Charge` (with the repository's local flagd fixture), Currency `Convert`, Email's health and order-confirmation HTTP endpoints, and Shipping `GetQuote` (with a local quote-service fixture). The service Dockerfiles are built from the repository root, matching their Docker Compose contexts. Kubernetes readiness probes use each service's gRPC health implementation or Email's `/health` endpoint.
 
 The PR and push jobs have read-only repository permissions and do not configure AWS credentials, call AWS, publish images, provision resources, or connect to a cluster. Local smoke tests use disposable containers and fixtures; they do not represent a live EKS validation.
 
@@ -36,6 +36,7 @@ These are local container checks, not a live EKS deployment. The GitHub Actions 
 | Payment | Root-context Docker build; `npm ci --omit=dev` | gRPC `Charge` returned a transaction ID using the local flagd fixture. The existing npm lockfile reports 59 audit findings (50 moderate, 8 high, 1 critical); dependency remediation is outside this CI/CD change. |
 | Currency | Root-context Docker build with `OPENTELEMETRY_CPP_VERSION=1.23.0` | gRPC `Convert` returned EUR for a USD request. |
 | Email | Root-context Docker build; `ruby -c src/email/email_server.rb` | HTTP `/health` returned `ok`; a confirmation POST completed and the local test mail adapter logged the recipient. |
+| Shipping | Root-context Docker build | gRPC `GetQuote` returned the configured USD quote from a local HTTP fixture. |
 
 ### Reproduce and verify
 

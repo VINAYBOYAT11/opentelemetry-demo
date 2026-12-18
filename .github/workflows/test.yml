@@ -17,6 +17,7 @@ on:
           - payment
           - currency
           - email
+          - shipping
       publish_image:
         description: Promote the smoke-tested image to ECR Public
         type: boolean
@@ -38,7 +39,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        service: [product-catalog, payment, currency, email]
+        service: [product-catalog, payment, currency, email, shipping]
     env:
       SERVICE: ${{ matrix.service }}
       IMAGE: ci-${{ matrix.service }}
@@ -76,7 +77,7 @@ jobs:
           docker network create "$network" >/dev/null
           cleanup() {
             docker logs "$container" 2>&1 || true
-            docker rm -f "$container" ci-flagd >/dev/null 2>&1 || true
+            docker rm -f "$container" ci-flagd ci-quote >/dev/null 2>&1 || true
             docker network rm "$network" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
@@ -102,6 +103,13 @@ jobs:
             email)
               docker run -d --name "$container" -p 127.0.0.1:8080:8080 \
                 -e EMAIL_PORT=8080 "$IMAGE" >/dev/null
+              ;;
+            shipping)
+              docker run -d --name ci-quote --network "$network" python:3.12-alpine \
+                python -c $'from http.server import BaseHTTPRequestHandler, HTTPServer\nclass Handler(BaseHTTPRequestHandler):\n def do_POST(self):\n  self.send_response(200)\n  self.end_headers()\n  self.wfile.write(b"12.34")\nHTTPServer(("0.0.0.0", 8090), Handler).serve_forever()' >/dev/null
+              docker run -d --name "$container" --network "$network" \
+                -p 127.0.0.1:8080:8080 -e SHIPPING_PORT=8080 \
+                -e QUOTE_ADDR=http://ci-quote:8090 "$IMAGE" >/dev/null
               ;;
           esac
 
@@ -145,6 +153,13 @@ jobs:
                 --data '{"email":"ci@example.com","order":{"order_id":"ci-order-1","shipping_tracking_id":"ci-track","shipping_cost":{"units":0,"nanos":0,"currency_code":"USD"},"shipping_address":{"street_address_1":"1 Main","street_address_2":"","city":"Test","country":"US","zip_code":"90210"},"items":[{"item":{"product_id":"ci-product","quantity":1},"cost":{"units":1,"nanos":0,"currency_code":"USD"}}]}}' \
                 http://127.0.0.1:8080/send_order_confirmation
               docker logs "$container" 2>&1 | grep -F 'Order confirmation email sent to: ci@example.com'
+              ;;
+            shipping)
+              grpcurl -plaintext -import-path pb -proto demo.proto \
+                -d '{"address":{"streetAddress":"1 Main","city":"Test","state":"CA","country":"US","zipCode":"90210"},"items":[{"productId":"ci-product","quantity":2}]}' \
+                127.0.0.1:8080 oteldemo.ShippingService/GetQuote \
+                | tee /tmp/service-response.json
+              jq -e '.costUsd.currencyCode == "USD" and (.costUsd.units | tonumber) == 12 and (.costUsd.nanos | tonumber) == 340000000' /tmp/service-response.json
               ;;
           esac
       - name: Save exact smoke-tested image for explicit promotion
@@ -260,6 +275,7 @@ jobs:
             payment) DEPLOYMENT=opentelemetry-demo-paymentservice; CONTAINER=paymentservice ;;
             currency) DEPLOYMENT=opentelemetry-demo-currencyservice; CONTAINER=currencyservice ;;
             email) DEPLOYMENT=opentelemetry-demo-emailservice; CONTAINER=emailservice ;;
+            shipping) DEPLOYMENT=opentelemetry-demo-shippingservice; CONTAINER=shippingservice ;;
             *) echo "Unsupported service: $SERVICE" >&2; exit 1 ;;
           esac
           target="deployment/$DEPLOYMENT"
@@ -306,6 +322,12 @@ jobs:
                   -H 'Content-Type: application/json' \
                   --data '{"email":"ci@example.com","order":{"order_id":"ci-order-1","shipping_tracking_id":"ci-track","shipping_cost":{"units":0,"nanos":0,"currency_code":"USD"},"shipping_address":{"street_address_1":"1 Main","street_address_2":"","city":"Test","country":"US","zip_code":"90210"},"items":[{"item":{"product_id":"ci-product","quantity":1},"cost":{"units":1,"nanos":0,"currency_code":"USD"}}]}}' \
                   http://127.0.0.1:18080/send_order_confirmation
+                ;;
+              shipping)
+                grpcurl -plaintext -import-path pb -proto demo.proto \
+                  -d '{"address":{"streetAddress":"1 Main","city":"Test","state":"CA","country":"US","zipCode":"90210"},"items":[{"productId":"ci-product","quantity":2}]}' \
+                  127.0.0.1:18080 oteldemo.ShippingService/GetQuote \
+                  | jq -e '.costUsd.currencyCode == "USD" and (.costUsd.units | tonumber) > 0' >/dev/null
                 ;;
             esac
           )
