@@ -1,0 +1,193 @@
+name: Manual service release
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        type: string
+        required: true
+      publish_image:
+        type: boolean
+        required: true
+      deploy_to_eks:
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && (inputs.publish_image || inputs.deploy_to_eks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image: ${{ steps.release.outputs.image }}
+    env:
+      AWS_REGION: us-east-1
+      SERVICE: ${{ inputs.service }}
+      ECR_PUBLIC_ALIAS: ${{ vars.AWS_ECR_PUBLIC_ALIAS }}
+      ECR_PUBLIC_REPOSITORY: ${{ vars.AWS_ECR_PUBLIC_REPOSITORY }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+    steps:
+      - name: Validate publish configuration
+        run: |
+          : "${ECR_PUBLIC_ALIAS:?Set AWS_ECR_PUBLIC_ALIAS}"
+          : "${ECR_PUBLIC_REPOSITORY:?Set AWS_ECR_PUBLIC_REPOSITORY}"
+          : "${AWS_ROLE_ARN:?Set AWS_ROLE_ARN}"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-tested-${{ inputs.service }}
+          path: /tmp/smoke-tested
+      - name: Verify and promote the exact smoke-tested image
+        id: release
+        run: |
+          set -euo pipefail
+          aws ecr-public get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin public.ecr.aws
+          docker load --input /tmp/smoke-tested/image.tar
+          expected_id=$(cat /tmp/smoke-tested/image-id)
+          actual_id=$(docker image inspect --format '{{.Id}}' "ci-$SERVICE")
+          [[ "$actual_id" == "$expected_id" ]]
+          image="public.ecr.aws/$ECR_PUBLIC_ALIAS/$ECR_PUBLIC_REPOSITORY:${SERVICE}-$GITHUB_SHA"
+          docker tag "ci-$SERVICE" "$image"
+          docker push "$image"
+          digest_ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          [[ "$digest_ref" == "${image%:*}@sha256:"* ]]
+          printf 'image=%s\n' "$digest_ref" >> "$GITHUB_OUTPUT"
+          printf 'Promoted smoke-tested %s image: %s\n' "$SERVICE" "$digest_ref" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-eks:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Main-2' && inputs.deploy_to_eks
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: eks-demo
+    concurrency:
+      group: eks-demo-${{ inputs.service }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.EKS_AWS_REGION }}
+      EKS_CLUSTER: ${{ vars.EKS_CLUSTER_NAME }}
+      K8S_NAMESPACE: ${{ vars.EKS_NAMESPACE }}
+      EKS_ROLE_ARN: ${{ vars.EKS_DEPLOY_ROLE_ARN }}
+      IMAGE: ${{ needs.publish.outputs.image }}
+      SERVICE: ${{ inputs.service }}
+    steps:
+      - name: Validate EKS configuration
+        run: |
+          : "${AWS_REGION:?Set EKS_AWS_REGION}"
+          : "${EKS_CLUSTER:?Set EKS_CLUSTER_NAME}"
+          : "${K8S_NAMESPACE:?Set EKS_NAMESPACE}"
+          : "${EKS_ROLE_ARN:?Set EKS_DEPLOY_ROLE_ARN}"
+          [[ "$IMAGE" =~ ^public\.ecr\.aws/.+@sha256:[0-9a-f]{64}$ ]]
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.EKS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - name: Install gRPC smoke-test client
+        run: go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
+      - name: Connect to the existing EKS cluster
+        run: |
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER" --kubeconfig "$RUNNER_TEMP/eks-demo-kubeconfig"
+          printf 'KUBECONFIG=%s\n' "$RUNNER_TEMP/eks-demo-kubeconfig" >> "$GITHUB_ENV"
+      - name: Release, verify application behavior and restore the previous image on failure
+        run: |
+          set -euo pipefail
+          case "$SERVICE" in
+            product-catalog) DEPLOYMENT=opentelemetry-demo-productcatalogservice; CONTAINER=productcatalogservice ;;
+            payment) DEPLOYMENT=opentelemetry-demo-paymentservice; CONTAINER=paymentservice ;;
+            currency) DEPLOYMENT=opentelemetry-demo-currencyservice; CONTAINER=currencyservice ;;
+            email) DEPLOYMENT=opentelemetry-demo-emailservice; CONTAINER=emailservice ;;
+            shipping) DEPLOYMENT=opentelemetry-demo-shippingservice; CONTAINER=shippingservice ;;
+            *) echo "Unsupported service: $SERVICE" >&2; exit 1 ;;
+          esac
+          target="deployment/$DEPLOYMENT"
+          k() { kubectl --namespace "$K8S_NAMESPACE" "$@"; }
+          current_image() {
+            k get "$target" -o "jsonpath={.spec.template.spec.containers[?(@.name=='$CONTAINER')].image}"
+          }
+          health() (
+            set -euo pipefail
+            k port-forward --address 127.0.0.1 "$target" 18080:8080 > /tmp/service-forward.log 2>&1 &
+            pf=$!
+            trap 'kill "$pf" 2>/dev/null || true' EXIT
+            for attempt in $(seq 1 30); do
+              if grep -q 'Forwarding from 127.0.0.1:18080' /tmp/service-forward.log; then break; fi
+              if ! kill -0 "$pf" 2>/dev/null; then
+                cat /tmp/service-forward.log >&2
+                return 1
+              fi
+              sleep 1
+            done
+            case "$SERVICE" in
+              product-catalog)
+                grpcurl -plaintext -import-path pb -proto demo.proto -d '{}' \
+                  127.0.0.1:18080 oteldemo.ProductCatalogService/ListProducts \
+                  | jq -e '.products | length > 0' >/dev/null
+                ;;
+              payment)
+                grpcurl -plaintext -import-path pb -proto demo.proto \
+                  -d '{"amount":{"currencyCode":"USD","units":"1"},"creditCard":{"creditCardNumber":"4242424242424242","creditCardCvv":123,"creditCardExpirationYear":2099,"creditCardExpirationMonth":12}}' \
+                  127.0.0.1:18080 oteldemo.PaymentService/Charge \
+                  | jq -e '.transactionId | length > 0' >/dev/null
+                ;;
+              currency)
+                grpcurl -plaintext -import-path pb -proto demo.proto \
+                  -d '{"from":{"currencyCode":"USD","units":"10"},"toCode":"EUR"}' \
+                  127.0.0.1:18080 oteldemo.CurrencyService/Convert \
+                  | jq -e '.currencyCode == "EUR" and (.units | tonumber) > 0' >/dev/null
+                ;;
+              email)
+                curl --fail --silent --show-error http://127.0.0.1:18080/health | grep -Fx 'ok' >/dev/null
+                curl --fail --silent --show-error -X POST \
+                  -H 'Content-Type: application/json' \
+                  --data '{"email":"ci@example.com","order":{"order_id":"ci-order-1","shipping_tracking_id":"ci-track","shipping_cost":{"units":0,"nanos":0,"currency_code":"USD"},"shipping_address":{"street_address_1":"1 Main","street_address_2":"","city":"Test","country":"US","zip_code":"90210"},"items":[{"item":{"product_id":"ci-product","quantity":1},"cost":{"units":1,"nanos":0,"currency_code":"USD"}}]}}' \
+                  http://127.0.0.1:18080/send_order_confirmation
+                ;;
+              shipping)
+                grpcurl -plaintext -import-path pb -proto demo.proto \
+                  -d '{"address":{"streetAddress":"1 Main","city":"Test","state":"CA","country":"US","zipCode":"90210"},"items":[{"productId":"ci-product","quantity":2}]}' \
+                  127.0.0.1:18080 oteldemo.ShippingService/GetQuote \
+                  | jq -e '.costUsd.currencyCode == "USD" and (.costUsd.units | tonumber) > 0' >/dev/null
+                ;;
+            esac
+          )
+          k rollout status "$target" --timeout=90s
+          previous=$(current_image)
+          : "${previous:?Target container not found in existing deployment}"
+          if [[ "$previous" == "$IMAGE" ]]; then
+            health
+            printf 'Already running %s; application smoke test passed.\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          k set image "$target" "$CONTAINER=$IMAGE"
+          if k rollout status "$target" --timeout=180s && [[ "$(current_image)" == "$IMAGE" ]] && health; then
+            printf 'Rolled out %s; application smoke test passed.\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$(current_image)" != "$IMAGE" ]]; then
+            echo 'Target changed outside this release; stopping without overwriting it.' >&2
+            exit 1
+          fi
+          if k set image "$target" "$CONTAINER=$previous" && k rollout status "$target" --timeout=180s && health; then
+            printf 'Release failed; previous image restored and reachable: %s\n' "$previous" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Release failed and recovery could not be verified.' >&2
+          fi
+          exit 1
